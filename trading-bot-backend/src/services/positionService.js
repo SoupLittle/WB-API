@@ -90,71 +90,126 @@ async function recordTrade(ticker, mode, action, shares, price) {
  * by the cron job in server.js, and also feeds Day Trader's exit-condition
  * checks (which read position.current_price).
  */
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// 'F_US_EQ' -> 'F', 'AAPL_US_EQ' -> 'AAPL'
+function shortTicker(t) {
+  return (t || '').toUpperCase().replace(/_.*$/, '');
+}
+
 /**
  * Reconcile local positions against what Trading212 ACTUALLY shows.
  *
- * This used to just fetch a fresh price for whatever was already in the
- * local `positions` table - it never checked whether that position still
- * genuinely existed on Trading212. That let "phantom" positions survive
- * locally after an order was cancelled (or never filled) on the broker's
- * side, since cancelling on Trading212 doesn't notify our database.
+ * Trading212 is the source of truth, with one deliberate exception:
+ * money tied up in a PENDING (placed, not yet filled) buy order counts
+ * as used. Local positions are written optimistically the moment an
+ * order is placed, so:
+ *   - holding on Trading212            -> sync to the real numbers
+ *                                         (+ any still-pending quantity)
+ *   - no holding, but a pending order  -> KEEP it (budget stays reserved)
+ *   - no holding, no pending order     -> cancelled/never happened: DELETE
+ *   - can't read open orders at all    -> KEEP and warn. Without that list
+ *                                         we can't tell "pending" from
+ *                                         "cancelled", and deleting wrongly
+ *                                         would free budget that is still
+ *                                         committed.
  *
- * Trading212's live portfolio is treated as the source of truth:
- *   - If it shows zero/no holding for a ticker we have locally, the local
- *     position is phantom (cancelled/never filled) - delete it.
- *   - If it shows a holding, sync our shares/avg_price/current_price to
- *     match exactly, in case of partial fills or manual intervention.
- *
- * One getPortfolio() call covers every local position, instead of one
- * API call per position - this avoids the rate-limiting we hit earlier
- * when we were calling a heavy endpoint once per ticker.
+ * NOK vs other currencies: on /equity/positions, per-share prices are in
+ * the STOCK'S currency (USD etc). Only walletImpact is in NOK. So NOK
+ * values come from walletImpact; per-share prices are derived from those
+ * (NOK / shares), never copied from currentPrice.
  */
 async function updateAllPositions() {
   const positions = db.prepare(`SELECT * FROM positions`).all();
 
   if (positions.length === 0) {
     console.log('   No open positions to reconcile.');
-    return { unchanged: 0, corrected: 0, removed: 0, failed: 0 };
+    return { unchanged: 0, corrected: 0, removed: 0, pending: 0, failed: 0 };
   }
 
-  let unchanged = 0;
-  let corrected = 0;
-  let removed = 0;
-  let failed = 0;
+  const fail = (n) => ({ unchanged: 0, corrected: 0, removed: 0, pending: 0, failed: n });
 
-  let portfolio;
+  // 1. What Trading212 says we really hold
+  let holdings;
+  let hasWalletImpact = true;
   try {
-    portfolio = await trading212.getPortfolio();
+    holdings = await trading212.getPositions();
   } catch (error) {
-    console.error('   Failed to fetch Trading212 portfolio - skipping reconciliation this cycle:', error.message);
-    return { unchanged: 0, corrected: 0, removed: 0, failed: positions.length };
+    console.log('   ⚠️ /equity/positions failed, falling back to legacy portfolio endpoint.');
+    console.log('      (NOK price values can\'t be verified from it - only share counts are synced.)');
+    hasWalletImpact = false;
+    try {
+      await sleep(5100); // legacy endpoint is limited to 1 request / 5s
+      holdings = await trading212.getPortfolio();
+    } catch (error2) {
+      console.error('   Failed to fetch Trading212 holdings - skipping reconciliation this cycle:', error2.message);
+      return fail(positions.length);
+    }
   }
+
+  // 2. What's still pending. null means "couldn't find out".
+  let openOrders = null;
+  try {
+    await sleep(1200); // stay clear of Trading212's per-endpoint rate limits
+    openOrders = await trading212.getOpenOrders();
+  } catch (error) {
+    console.log('   ⚠️ Could not fetch open orders - will not delete anything this cycle.');
+  }
+
+  const result = { unchanged: 0, corrected: 0, removed: 0, pending: 0, failed: 0 };
 
   for (const position of positions) {
     try {
-      const upperTicker = position.ticker.toUpperCase();
-      const match = portfolio.find(p =>
-        p.ticker === upperTicker || p.ticker === `${upperTicker}_US_EQ`
-      );
+      const sym = position.ticker.toUpperCase();
 
-      if (!match || !match.quantity || match.quantity <= 0) {
-        // Trading212 has nothing for this ticker - the order behind this
-        // local position never actually filled, or was cancelled/sold
-        // outside the bot. Remove it so Holdings reflects reality.
+      const holding = holdings.find(h => shortTicker(h.instrument?.ticker || h.ticker) === sym);
+      const heldQty = holding ? (holding.quantity || 0) : 0;
+
+      const pendingBuyQty = (openOrders || [])
+        .filter(o => o.side === 'BUY' && shortTicker(o.ticker || o.instrument?.ticker) === sym)
+        .reduce((sum, o) => sum + Math.max(0, (o.quantity || 0) - (o.filledQuantity || 0)), 0);
+
+      // Case A: nothing held on Trading212
+      if (heldQty <= 0) {
+        if (pendingBuyQty > 0) {
+          console.log(`   ⏳ ${position.ticker}: order pending (${pendingBuyQty} shares) - keeping reserved budget`);
+          result.pending++;
+          continue;
+        }
+        if (openOrders === null) {
+          console.log(`   ⚠️ ${position.ticker}: not held, and pending orders unknown - leaving as is`);
+          result.pending++;
+          continue;
+        }
         db.prepare('DELETE FROM positions WHERE id = ?').run(position.id);
-        console.log(`   🗑️  Removed ${position.ticker} - not found in real Trading212 portfolio (likely cancelled/never filled)`);
-        removed++;
+        console.log(`   🗑️  Removed ${position.ticker} - not held and no pending order (cancelled / never filled)`);
+        result.removed++;
         continue;
       }
 
-      const shares = match.quantity;
-      const avgPrice = match.averagePrice || position.avg_price;
-      const currentPrice = match.currentPrice || position.current_price || avgPrice;
-      const invested = shares * avgPrice;
-      const currentValue = shares * currentPrice;
+      // Case B: held (possibly with more still pending)
+      const estPerShareNOK = position.current_price || position.avg_price;
+      let investedFilled, valueFilled;
+
+      if (hasWalletImpact && holding.walletImpact &&
+          holding.walletImpact.totalCost != null && holding.walletImpact.currentValue != null) {
+        investedFilled = holding.walletImpact.totalCost;   // NOK
+        valueFilled = holding.walletImpact.currentValue;   // NOK
+      } else {
+        // No verified NOK figures - keep our own NOK per-share numbers
+        investedFilled = heldQty * position.avg_price;
+        valueFilled = heldQty * estPerShareNOK;
+      }
+
+      const shares = heldQty + pendingBuyQty;
+      const invested = investedFilled + pendingBuyQty * estPerShareNOK;
+      const currentValue = valueFilled + pendingBuyQty * estPerShareNOK;
+      const avgPrice = invested / shares;
+      const currentPrice = currentValue / shares;
       const profitLoss = currentValue - invested;
 
-      const changed = shares !== position.shares || avgPrice !== position.avg_price;
+      const changed = Math.abs(shares - position.shares) > 1e-9 ||
+                      Math.abs(avgPrice - position.avg_price) / position.avg_price > 0.001;
 
       db.prepare(`
         UPDATE positions
@@ -163,19 +218,19 @@ async function updateAllPositions() {
       `).run(shares, avgPrice, currentPrice, invested, currentValue, profitLoss, position.id);
 
       if (changed) {
-        console.log(`   🔄 Corrected ${position.ticker}: local had ${position.shares} shares @ ${position.avg_price}, Trading212 shows ${shares} @ ${avgPrice}`);
-        corrected++;
+        console.log(`   🔄 Corrected ${position.ticker}: local had ${position.shares} shares @ ${position.avg_price.toFixed(2)} NOK, now ${shares} @ ${avgPrice.toFixed(2)} NOK${pendingBuyQty > 0 ? ` (incl. ${pendingBuyQty} pending)` : ''}`);
+        result.corrected++;
       } else {
-        unchanged++;
+        result.unchanged++;
       }
     } catch (error) {
       console.error(`   Failed to reconcile ${position.ticker}:`, error.message);
-      failed++;
+      result.failed++;
     }
   }
 
-  console.log(`   Reconciled: ${unchanged} unchanged, ${corrected} corrected, ${removed} removed${failed > 0 ? `, ${failed} failed` : ''}.`);
-  return { unchanged, corrected, removed, failed };
+  console.log(`   Reconciled: ${result.unchanged} unchanged, ${result.corrected} corrected, ${result.pending} pending, ${result.removed} removed${result.failed > 0 ? `, ${result.failed} failed` : ''}.`);
+  return result;
 }
 
 module.exports = {

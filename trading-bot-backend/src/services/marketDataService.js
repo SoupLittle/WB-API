@@ -37,6 +37,12 @@ const BASE_URL = 'https://api.twelvedata.com';
 const MIN_INTERVAL_MS = 1000; // conservative spacing between calls
 const DAILY_LIMIT = 800;
 
+// Set once Twelve Data tells us fundamentals need a paid plan (HTTP 403).
+// After that we stop asking for the rest of this process's life, instead of
+// burning one of the 800 daily requests (plus a 1s throttle wait) per stock
+// per scan on a call that is guaranteed to fail. Restart after upgrading.
+let fundamentalsBlocked = false;
+
 let lastCallTime = 0;
 let dailyCount = 0;
 let dailyCountResetAt = getNextMidnight();
@@ -116,6 +122,8 @@ async function getQuote(ticker, exchange = null) {
 async function getFundamentals(ticker, exchange = null) {
   const empty = { peRatio: null, roe: null, debtToEquity: null };
 
+  if (fundamentalsBlocked) return empty;
+
   if (!API_KEY) {
     console.log('   ⚠️ TWELVEDATA_API_KEY not set in .env - cannot fetch fundamentals');
     return empty;
@@ -130,9 +138,10 @@ async function getFundamentals(ticker, exchange = null) {
     const response = await axios.get(`${BASE_URL}/statistics`, { params });
 
     if (response.data?.status === 'error') {
+      if (response.data.code === 403 || response.data.code === 401) {
+        return blockFundamentals();
+      }
       console.log(`   ⚠️ Twelve Data fundamentals for ${ticker}: ${response.data.message}`);
-      console.log('   (This may mean fundamentals require a paid Twelve Data plan -');
-      console.log('    price data still works independently of this.)');
       return empty;
     }
 
@@ -151,9 +160,19 @@ async function getFundamentals(ticker, exchange = null) {
 
     return { peRatio, roe, debtToEquity };
   } catch (error) {
+    if (error.response?.status === 403 || error.response?.status === 401) {
+      return blockFundamentals();
+    }
     console.log(`   ❌ Twelve Data fundamentals error for ${ticker}: ${error.message}`);
     return empty;
   }
+}
+
+function blockFundamentals() {
+  fundamentalsBlocked = true;
+  console.log('   ℹ️ Twelve Data fundamentals need a paid plan (HTTP 403). Not asking again this run -');
+  console.log('      P/E, ROE and debt/equity stay as stored (manual). Prices are unaffected.');
+  return { peRatio: null, roe: null, debtToEquity: null };
 }
 
 /**

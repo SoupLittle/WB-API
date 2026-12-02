@@ -354,7 +354,13 @@ const TradingDashboard = () => {
                 warrenPositions.map(pos => (
                   <div key={pos.id} className="bg-black/30 rounded-xl p-4">
                     <div className="flex justify-between">
-                      <div><p className="font-bold">{pos.ticker}</p><p className="text-sm">{pos.shares} shares</p></div>
+                      <div>
+                        <p className="font-bold">{pos.ticker}</p>
+                        <p className="text-sm">{pos.shares} shares</p>
+                        {pendingOrders.some(o => o.ticker === pos.ticker) && (
+                          <p className="text-xs text-yellow-300">⏳ includes an unfilled order</p>
+                        )}
+                      </div>
                       <div className="text-right">
                         <p className="font-bold">{pos.current_value?.toFixed(0)} NOK</p>
                         <p className={pos.profit_loss > 0 ? 'text-green-400' : 'text-red-400'}>

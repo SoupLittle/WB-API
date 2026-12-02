@@ -20,7 +20,8 @@ async function testReconcile() {
   console.log('========================================');
   console.log(`Unchanged: ${result.unchanged}`);
   console.log(`Corrected: ${result.corrected}`);
-  console.log(`Removed (phantom): ${result.removed}`);
+  console.log(`Pending (kept, counts as used): ${result.pending}`);
+  console.log(`Removed (cancelled / never filled): ${result.removed}`);
   console.log(`Failed: ${result.failed}`);
   console.log('========================================\n');
 }

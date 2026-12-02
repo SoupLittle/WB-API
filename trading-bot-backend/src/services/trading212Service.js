@@ -125,6 +125,27 @@ async function getPortfolio() {
 }
 
 /**
+ * Get open positions from Trading212's newer /equity/positions endpoint.
+ * Unlike the legacy /equity/portfolio, each position includes a
+ * `walletImpact` block (totalCost, currentValue, unrealizedProfitLoss)
+ * already converted into the ACCOUNT currency (NOK). Per-share prices
+ * on this endpoint (averagePricePaid, currentPrice) are in the stock's
+ * own currency (e.g. USD) - so never store those as NOK.
+ * Rate limit: 1 request per second.
+ * @returns {Promise<Array>} Open positions
+ */
+async function getPositions() {
+  try {
+    console.log('📊 Fetching positions (account-currency values)...');
+    const response = await api.get('/equity/positions');
+    console.log(`✅ Positions retrieved: ${response.data.length} positions`);
+    return response.data;
+  } catch (error) {
+    handleApiError(error, 'getPositions');
+  }
+}
+
+/**
  * Get a specific position by ticker
  * @param {string} ticker - Stock ticker (e.g., 'AAPL')
  * @returns {Promise<Object|null>} Position object or null if not found
@@ -375,6 +396,7 @@ module.exports = {
   
   // Portfolio
   getPortfolio,
+  getPositions,
   getPosition,
   
   // Orders
